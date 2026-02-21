@@ -1,0 +1,181 @@
+version: "3.8"
+
+services:
+  mariadb:
+    image: mariadb:10.6
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --skip-innodb-read-only-compressed
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    networks: [erpnet]
+    restart: unless-stopped
+
+  redis-cache:
+    image: redis:7-alpine
+    volumes: [redis_cache_data:/data]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:7-alpine
+    volumes: [redis_queue_data:/data]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: futureal/erpnext:v15-allapps
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on: [mariadb, redis-cache, redis-queue]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  frontend:
+    image: futureal/erpnext:v15-allapps
+    command: ["nginx-entrypoint.sh"]
+    environment:
+      BACKEND: app:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME}
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+    ports:
+      - "9065:8080"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites:ro
+      - logs:/var/log/nginx
+    depends_on: [app, websocket]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  websocket:
+    image: futureal/erpnext:v15-allapps
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/socketio.js"]
+    environment:
+      DB_HOST: mariadb
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on: [redis-cache, redis-queue]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  queue-short:
+    image: futureal/erpnext:v15-allapps
+    command: ["bench", "worker", "--queue", "short,default"]
+    environment:
+      DB_HOST: mariadb
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on: [app]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  queue-long:
+    image: futureal/erpnext:v15-allapps
+    command: ["bench", "worker", "--queue", "long,default"]
+    environment:
+      DB_HOST: mariadb
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on: [app]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  scheduler:
+    image: futureal/erpnext:v15-allapps
+    command: ["bench", "schedule"]
+    environment:
+      DB_HOST: mariadb
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on: [app]
+    networks: [erpnet]
+    restart: unless-stopped
+
+  create-site:
+    image: futureal/erpnext:v15-allapps
+    depends_on: [mariadb, redis-cache, redis-queue]
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SITE_NAME: ${SITE_NAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -e
+        if [ -d "/home/frappe/frappe-bench/sites/${SITE_NAME}" ]; then
+          echo "Site ${SITE_NAME} already exists. Exiting."
+          exit 0
+        fi
+        bench new-site "${SITE_NAME}" \
+          --mariadb-root-password "${MYSQL_ROOT_PASSWORD}" \
+          --admin-password "${ADMIN_PASSWORD}" \
+          --db-host "${DB_HOST}" \
+          --install-app erpnext \
+          --set-default
+        for a in hrms payments crm helpdesk insights wiki lms drive builder; do
+          bench --site "${SITE_NAME}" install-app "${a}" || true
+        done
+        bench --site "${SITE_NAME}" enable-scheduler
+        bench --site "${SITE_NAME}" set-maintenance-mode off
+        echo "Site created: ${SITE_NAME}"
+    networks: [erpnet]
+    restart: "no"
+
+networks:
+  erpnet:
+    driver: bridge
+
+volumes:
+  mariadb_data:
+  redis_cache_data:
+  redis_queue_data:
+  sites:
+  logs:
